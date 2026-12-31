@@ -513,10 +513,10 @@
       const s = E.sessions(db, lift, 'comp', undefined, idx).filter((x) => !x.low);
       const goal = db.goals[lift];
       if (m) total += Math.round(m.value);
-      return `<section class="card"><div class="row between"><div><span class="eyebrow">${lift}</span><div class="num" style="font-size:34px">${m ? Math.round(dw(m.value)) : '—'} <span class="small muted">${su()} est. max</span></div></div></div>
+      return `<section class="card"><div class="row between"><div><span class="eyebrow">${lift}</span>${m ? `<div class="num" style="font-size:34px">${Math.round(dw(m.value))} <span class="small muted">${su()} est. max</span></div>` : '<div class="nosets muted">No sets yet</div>'}</div></div>
         ${spark(s.map((x) => x.est))}
         ${goal && m ? `<div class="bar" style="margin-top:8px"><i style="width:${Math.min(100, (m.value / goal) * 100)}%"></i></div><p class="small muted" style="margin-top:4px">${Math.round((m.value / goal) * 100)}% of your ${Math.round(dw(goal))} goal</p>` : ''}
-        <p class="small muted" style="margin-top:4px">${m && m.source === 'log' ? `Best set of your last 4 weeks: ${dw(m.from.p.weight)} × ${m.from.p.reps} at RPE ${m.from.p.rpe}${m.from.p.explicit ? '' : ' (as planned)'}` : m ? 'From the max you entered' : 'Log a set to see this'}</p></section>`;
+        ${m ? `<p class="small muted" style="margin-top:4px">${m.source === 'log' ? `Best set of your last 4 weeks: ${dw(m.from.p.weight)} × ${m.from.p.reps} at RPE ${m.from.p.rpe}${m.from.p.explicit ? '' : ' (as planned)'}` : 'From the max you entered'}</p>` : ''}</section>`;
     }).join('');
     const rec = E.recovery(db);
     const none = new Set();
@@ -529,7 +529,7 @@
       <div class="lifts">${cards}</div>
       <section class="card"><h3>Max calculator</h3>
         <div class="grid3" style="margin-top:10px"><label><span class="lbl">Weight</span><input id="cw" inputmode="decimal" data-f="calc"></label><label><span class="lbl">Reps</span><input id="cr" inputmode="numeric" data-f="calc" value="1"></label><label><span class="lbl">RPE</span><select id="ce" data-f="calc">${['10', '9.5', '9', '8.5', '8', '7.5', '7', '6.5', '6'].map((v) => `<option ${v === '8' ? 'selected' : ''}>${v}</option>`).join('')}</select></label></div>
-        <p class="num" id="cout" style="font-size:28px;margin-top:8px;color:var(--good)">—</p>
+        <p class="num" id="cout" role="status"></p>
         <details data-d="table" ${view.details.has('table') ? 'open' : ''}><summary>RPE chart (% of max)</summary><table><tr><th>RPE</th>${[1, 2, 3, 4, 5, 6, 8].map((r) => `<th>${r}r</th>`).join('')}</tr>${[10, 9.5, 9, 8.5, 8, 7.5, 7, 6.5, 6].map((p) => `<tr><td><b>${p}</b></td>${[1, 2, 3, 4, 5, 6, 8].map((r) => `<td>${Math.round(E.pct(r, p) * 100)}</td>`).join('')}</tr>`).join('')}</table></details>
       </section>
       <section class="card"><h3>Recovery</h3><p class="small muted">Estimated from sets you log here. Fades back over a couple of days.</p>
@@ -1244,6 +1244,14 @@
     return typed || goalFor(t, s);
   }
   const platesView = () => header('Plates', 'What goes on the bar') + platesBody();
+  // Opened from the menu, the calculator starts on today's next barbell weight.
+  function loadNext() {
+    const day = curDay();
+    const next = day && day.items.find((it) => barbell(it) && !isFinished(it) && nextWeight(it));
+    if (!next) return;
+    Object.assign(db.loader, { target: String(parseFloat(nextWeight(next))), unit: su(), pct: 100 });
+    autoload(); save();
+  }
   function platesBody() {
     const L = db.loader, o = loaderSet(), sys = o.sys;
     const stack = L.stack.filter((w) => PL.PLATES[sys].includes(w)).sort((a, b) => b - a);
@@ -1257,15 +1265,15 @@
     return `<div class="stack loader">
       <section class="card">
         <div class="grid2 totals"><div class="tile"><span>Kilograms</span><b class="num">${tenth(both.kg)}</b></div><div class="tile"><span>Pounds</span><b class="num">${tenth(both.lb)}</b></div></div>
-        <div class="barbell" aria-hidden="true"><div>${collar}${[...stack].reverse().map(disc).join('')}<u></u><s>${o.bar} ${sys}</s><u></u>${stack.map(disc).join('')}${collar}</div></div>
+        <div class="barbell" aria-hidden="true"><div><em></em>${collar}${[...stack].reverse().map(disc).join('')}<u></u><s>${o.bar} ${sys}</s><u></u>${stack.map(disc).join('')}${collar}<em></em></div></div>
         <p class="small muted" style="text-align:center">Each side: ${tenth(stack.reduce((a, b) => a + b, 0))} ${sys} · bar ${o.bar} ${sys}${o.collars ? ` · collars ${PL.COLLARS[sys]} ${sys}` : ''}</p>
         ${goal !== null && Math.abs(gap) >= 0.3 ? `<p class="small" style="text-align:center;color:var(--amber)">${gap > 0 ? `${gap} ${sys} under ${tenth(goal)}: these plates can't make it exactly.` : `The empty bar is already ${-gap} ${sys} over.`}</p>` : ''}
         ${stack.length ? `<div class="row wrap" style="justify-content:center;margin-top:8px">${[...counts].map(([w, c]) => `<button class="chip" data-a="plate-off-bar" data-w="${w}" aria-label="Take one ${w} off each side">${c} × ${w} ✕</button>`).join('')}<button class="chip" data-a="plate-clear">Clear</button></div>` : ''}
       </section>
       <section class="card stack">
         <div><span class="lbl">Load this weight</span><div class="loadrow"><input id="ptarget" data-f="ptarget" inputmode="decimal" value="${esc(L.target)}" placeholder="e.g. 225" aria-label="Weight to load"><select data-f="punit" aria-label="Unit">${['lb', 'kg'].map((u) => `<option ${(L.unit || su()) === u ? 'selected' : ''}>${u}</option>`).join('')}</select><button class="btn sm" data-a="plate-load">Load</button></div></div>
-        ${today.length ? `<div class="chips">${today.map((x) => `<button class="chip" data-a="to-plates" data-id="${x.it.id}">${esc(x.it.name)} · ${x.w}</button>`).join('')}</div>` : ''}
-        <div><span class="lbl">Warm-up</span><div class="chips">${[100, 90, 85, 80, 75, 70, 60].map((p) => `<button class="chip red ${L.pct === p ? 'on' : ''}" data-a="plate-pct" data-p="${p}">${p}%</button>`).join('')}</div></div>
+        ${today.length ? `<div class="row wrap">${today.map((x) => `<button class="chip" data-a="to-plates" data-id="${x.it.id}">${esc(x.it.name)} · ${x.w}</button>`).join('')}</div>` : ''}
+        <div><span class="lbl">Warm-up</span><div class="chips warm">${[100, 90, 85, 80, 75, 70, 60].map((p) => `<button class="chip red ${L.pct === p ? 'on' : ''}" data-a="plate-pct" data-p="${p}">${p}%</button>`).join('')}</div></div>
       </section>
       <section class="card stack">
         <div><span class="lbl">Add a plate to each side</span><div class="rack">${PL.PLATES[sys].map((w) => { const gone = L.off[sys].includes(w); return `<div class="${gone ? 'gone' : ''}"><button class="pl ${sys}${String(w).replace('.', '_')}" data-a="plate-add" data-w="${w}" aria-label="Add ${w} ${sys}">${w}</button><button class="have" data-a="plate-have" data-w="${w}" aria-pressed="${!gone}" aria-label="The gym has ${w} ${sys} plates">${gone ? 'Off' : 'On'}</button></div>`; }).join('')}</div>
@@ -1323,7 +1331,7 @@
   const openPlan = (text, link) => readPlanText(text).then((plan) => offerPlan(plan, link), (e) => toast(e.message));
 
   const ACT = {
-    tab: (b) => { view.tab = b.dataset.tab; view.prepared = null; view.rate = null; view.planWeek = null; view.panel = null; $('#layer').innerHTML = ''; render(); root.scrollTo(0, 0); },
+    tab: (b) => { if (b.dataset.tab === 'plates') loadNext(); view.tab = b.dataset.tab; view.prepared = null; view.rate = null; view.planWeek = null; view.panel = null; $('#layer').innerHTML = ''; render(); root.scrollTo(0, 0); },
     week: (b) => { db.ui.week = +b.dataset.i; view.open = null; view.set = null; view.rate = null; view.prepared = null; save(); render(); },
     day: (b) => { db.ui.day = +b.dataset.i; view.open = null; view.set = null; view.rate = null; view.prepared = null; save(); close(); render(); root.scrollTo(0, 0); },
     open: (b) => { view.open = b.dataset.id; view.set = null; render(); root.scrollTo(0, 0); },
@@ -1499,7 +1507,7 @@
     else if (f === 'rep') { const l = logOf(el.dataset.id), s = +el.dataset.s; l.reps = l.reps || []; for (let i = 0; i < s; i++) l.reps[i] = l.reps[i] || ''; l.reps[s] = el.value.replace(/\D/g, '').slice(0, 2); save(); view.open = el.dataset.id; view.set = s; relabel(el.dataset.id, s); }
     else if (f === 'calc') {
       const w = parseFloat($('#cw').value), r = parseInt($('#cr').value, 10), p = parseFloat($('#ce').value);
-      $('#cout').textContent = w > 0 && r > 0 && r <= 12 ? `${Math.round(E.e1rm(w, r, p))} ${su()} max` : '—';
+      $('#cout').textContent = w > 0 && r > 0 && r <= 12 ? `${Math.round(E.e1rm(w, r, p))} ${su()} max` : '';
     } else if (f === 'nname') draft.name = el.value;
     else if (f === 'q') { view.q = el.value; const box = $('#libList'); box.innerHTML = libraryList(); hydrate(box); }
   }
