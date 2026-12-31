@@ -79,6 +79,8 @@
     const out = { name: db.profile.name, units: db.profile.units, block: block ? block.name : '', made: new Date().toISOString(), maxes: {}, days: [] };
     for (const lift of E.MAIN) { const m = E.estimateMax(db, lift, 'comp', undefined, idx); if (m) out.maxes[lift] = Math.round(m.value); }
     if (!block) return out;
+    // The coach reads weights in the units their plan is written in.
+    const inPlan = (l) => E.convertText(l.load || '', l.unit || db.profile.units, db.profile.units);
     block.weeks.forEach((w, i) => {
       if (scope !== 'block' && i !== wi) return;
       w.days.forEach((d, j) => {
@@ -88,7 +90,7 @@
           const sets = (l.sets || []).filter(Boolean).length;
           return {
             id: it.id, name: it.name, plan: [`${it.sets} × ${it.reps}`, it.rpe && `RPE ${it.rpe}`, it.load].filter(Boolean).join(' · '),
-            load: l.load || '', reps: (l.reps || []).filter(Boolean).join(' / '), sets, rpe: l.rpe || '', feel: l.feel || '', cue: l.cue || '', link: l.link || '',
+            load: inPlan(l), reps: (l.reps || []).filter(Boolean).join(' / '), sets, rpe: l.rpe || '', feel: l.feel || '', cue: l.cue || '', link: l.link || '',
             videos: (videos || []).filter((v) => v.itemId === it.id)
           };
         });
@@ -136,7 +138,7 @@
     const rows = [['Block', 'Week', 'Day', 'Exercise', 'Sets', 'Reps', 'RPE', 'Load', 'Actual', 'Reps done', 'Actual RPE', 'Feel', 'Notes', 'My cues', 'Link']];
     for (const r of E.timeline(db)) {
       const l = db.logs[r.item.id] || {};
-      rows.push([r.block.name, r.week.name, r.day.name, r.item.name, r.item.sets, r.item.reps, r.item.rpe, r.item.load, l.load, (l.reps || []).filter(Boolean).join('/'), l.rpe, l.feel, r.item.note, l.cue, l.link]);
+      rows.push([r.block.name, r.week.name, r.day.name, r.item.name, r.item.sets, r.item.reps, r.item.rpe, r.item.load, E.convertText(l.load || '', l.unit || db.profile.units, db.profile.units), (l.reps || []).filter(Boolean).join('/'), l.rpe, l.feel, r.item.note, l.cue, l.link]);
     }
     return rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
   };
@@ -166,19 +168,40 @@
   /* ---------- Link: the report itself, packed into the part after # ---------- */
   const b64 = (bytes) => { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
   const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
-  S.encodeLink = async function (report) {
-    const slim = Object.assign({}, report, { days: report.days.map((d) => Object.assign({}, d, { lines: d.lines.map((l) => { const o = Object.assign({}, l); delete o.videos; delete o.id; for (const k of Object.keys(o)) if (o[k] === '' || o[k] === 0) delete o[k]; return o; }) })) });
-    const bytes = new TextEncoder().encode(JSON.stringify(slim));
+  // JSON, raw DEFLATE where the browser can, base64url. "z" packed, "p" plain.
+  S.pack = async function (value) {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
     if (typeof CompressionStream !== 'undefined') {
       const packed = await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer();
       return 'z' + b64(new Uint8Array(packed));
     }
     return 'p' + b64(bytes);
   };
-  S.decodeLink = async function (code) {
+  // Stops unpacking past `limit` bytes, so a small link can't blow up into a huge one.
+  S.unpack = async function (code, limit) {
+    const max = limit || 2000000;
     let bytes = unb64(code.slice(1));
-    if (code[0] === 'z') bytes = new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
-    const r = JSON.parse(new TextDecoder().decode(bytes));
+    if (code[0] === 'z') {
+      const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+      const parts = [];
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > max) { reader.cancel().catch(() => {}); throw new Error('too big'); }
+        parts.push(value);
+      }
+      bytes = await readBytes(new Blob(parts));
+    } else if (code[0] !== 'p' || bytes.length > max) throw new Error('bad link');
+    return JSON.parse(new TextDecoder().decode(bytes));
+  };
+  S.encodeLink = async function (report) {
+    const slim = Object.assign({}, report, { days: report.days.map((d) => Object.assign({}, d, { lines: d.lines.map((l) => { const o = Object.assign({}, l); delete o.videos; delete o.id; for (const k of Object.keys(o)) if (o[k] === '' || o[k] === 0) delete o[k]; return o; }) })) });
+    return S.pack(slim);
+  };
+  S.decodeLink = async function (code) {
+    const r = await S.unpack(code);
     if (!r || !Array.isArray(r.days)) throw new Error('bad link');
     return r;
   };

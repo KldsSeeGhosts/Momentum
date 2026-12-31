@@ -13,8 +13,11 @@
     settings: {
       restSec: 150, autoRest: true, sound: true,
       bumps: { squat: 2, bench: 1, deadlift: 1.5 },
-      plates: {}
+      plates: {},
+      show: '', restDays: [], step: { lb: 5, kg: 2.5 }
     },
+    rest: [],
+    loader: { sys: '', bar: 0, collars: false, off: { kg: [], lb: [] }, target: '', unit: '', pct: 100, stack: [] },
     maxes: {}, goals: {},
     blocks: [], currentBlockId: null,
     logs: {}, sessions: {}, health: [],
@@ -33,6 +36,7 @@
     for (const k of ['maxes', 'goals', 'logs', 'sessions']) db[k] = raw[k] && typeof raw[k] === 'object' ? raw[k] : {};
     db.health = Array.isArray(raw.health) ? raw.health : [];
     db.ui = Object.assign({ week: 0, day: 0 }, raw.ui);
+    D.tidy(db);
     db.blocks.forEach((bl) => {
       bl.id = String(bl.id || E.uid('blk'));
       bl.name = String(bl.name || 'Block');
@@ -53,6 +57,108 @@
     });
     if (!db.blocks.some((x) => x.id === db.currentBlockId)) db.currentBlockId = db.blocks.length ? db.blocks[db.blocks.length - 1].id : null;
     return db;
+  };
+
+  const unitOr = (v, other) => (v === 'kg' || v === 'lb' ? v : other);
+  const nums = (list) => (Array.isArray(list) ? list.map(Number).filter((v) => v > 0 && v <= 100) : []);
+  // Settings that end up on screen or in sums are held to what the app knows.
+  D.tidy = function (db) {
+    db.profile.units = unitOr(db.profile.units, 'lb');
+    const s = db.settings, blank = D.blank();
+    s.show = unitOr(s.show, '');
+    s.restDays = Array.isArray(s.restDays) ? s.restDays.map(Number).filter((v) => Number.isInteger(v) && v >= 0 && v <= 6) : [];
+    s.step = { lb: s.step && s.step.lb === 2.5 ? 2.5 : 5, kg: s.step && s.step.kg === 1.25 ? 1.25 : 2.5 };
+    db.rest = Array.isArray(db.rest) ? db.rest.filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).slice(-120) : [];
+    const l = Object.assign(blank.loader, db.loader);
+    l.sys = unitOr(l.sys, '');
+    l.unit = unitOr(l.unit, '');
+    l.bar = Number(l.bar) || 0;
+    l.pct = Number(l.pct) > 0 && Number(l.pct) <= 100 ? Number(l.pct) : 100;
+    l.target = Number(l.target) > 0 ? String(Number(l.target)) : '';
+    l.off = { kg: nums(l.off && l.off.kg), lb: nums(l.off && l.off.lb) };
+    l.stack = nums(l.stack).slice(0, 20);
+    db.loader = l;
+    return db;
+  };
+
+  /* ---------- A block sent by a coach, as a file or a link ---------- */
+  D.PLAN_LIMIT = 500000;
+  D.isPlan = (o) => !!(o && typeof o === 'object' && o.app === 'momentum-plan');
+  const textOf = (v, max) => String(v === null || v === undefined ? '' : v).replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ').trim().slice(0, max || 200);
+  // Checks a plan file and rebuilds it with the app's own ids. Throws with a plain reason.
+  D.readPlan = function (raw) {
+    if (!D.isPlan(raw) || !raw.block || !Array.isArray(raw.block.weeks)) throw new Error("That isn't a Momentum plan.");
+    if (raw.version !== 1) throw new Error('This plan was made for a newer version of the app.');
+    if (JSON.stringify(raw).length > D.PLAN_LIMIT) throw new Error('This plan is too big to open.');
+    if (raw.units !== 'lb' && raw.units !== 'kg') throw new Error("This plan doesn't say whether it is in lb or kg.");
+    const tooBig = () => { throw new Error('This plan has more weeks, days or lines than the app can hold.'); };
+    if (raw.block.weeks.length > 12) tooBig();
+    let lines = 0;
+    const weeks = raw.block.weeks.map((w, wi) => {
+      const days = w && Array.isArray(w.days) ? w.days : [];
+      if (days.length > 14) tooBig();
+      return {
+        name: textOf(w && w.name) || `Week ${wi + 1}`,
+        days: days.map((d, di) => {
+          const items = d && Array.isArray(d.items) ? d.items : [];
+          if (items.length > 40) tooBig();
+          return {
+            id: E.uid('day'), name: textOf(d && d.name) || `Day ${di + 1}`,
+            items: items.filter((it) => it && textOf(it.name)).map((it) => {
+              lines++;
+              const item = { id: E.uid('ex'), name: textOf(it.name), sets: textOf(it.sets) || '1', reps: textOf(it.reps), rpe: textOf(it.rpe), load: textOf(it.load), note: textOf(it.note, 500) };
+              if (['squat', 'bench', 'deadlift', 'accessory'].includes(it.lift)) item.lift = it.lift;
+              return item;
+            })
+          };
+        }).filter((d) => d.items.length)
+      };
+    }).filter((w) => w.days.length);
+    if (!lines) throw new Error('This plan has no exercises in it.');
+    return {
+      units: raw.units, from: textOf(raw.from, 60), for: textOf(raw.for, 60), lines,
+      block: { id: E.uid('blk'), name: textOf(raw.block.name, 60) || "Coach's block", source: 'coach', bump: {}, weeks }
+    };
+  };
+  const shape = (block, units, to) => JSON.stringify(block.weeks.map((w) => w.days.map((d) => d.items.map((i) => [i.name, i.sets, i.reps, i.rpe, E.convertText(i.load, units, to), i.note]))));
+  D.sameName = (db, name) => db.blocks.find((b) => b.name.trim().toLowerCase() === name.trim().toLowerCase()) || null;
+  D.alreadyHave = (db, plan) => db.blocks.some((b) => b.name.trim().toLowerCase() === plan.block.name.trim().toLowerCase() && shape(b, db.profile.units, db.profile.units) === shape(plan.block, plan.units, db.profile.units));
+
+  // Adds a read plan. With replace, the block of the same name gives up its place,
+  // and lines that match keep their ids, so logs and videos stay on them. If a
+  // logged or filmed line has no match, the old block is kept as well.
+  // used: ids of lines that have a video.
+  D.addPlan = function (db, plan, replace, used) {
+    const block = JSON.parse(JSON.stringify(plan.block));
+    if (!db.blocks.length) { db.profile.units = plan.units; if (!db.profile.name) db.profile.name = plan.for; }
+    block.weeks.forEach((w) => w.days.forEach((d) => d.items.forEach((it) => { it.load = E.convertText(it.load, plan.units, db.profile.units); })));
+    const old = replace ? D.sameName(db, block.name) : null;
+    let kept = false;
+    if (old) {
+      const at = db.blocks.indexOf(old);
+      const keyed = (b) => {
+        const map = new Map();
+        b.weeks.forEach((w, wi) => w.days.forEach((d, di) => {
+          const seen = {};
+          d.items.forEach((it) => { const n = E.nameKey(it.name); seen[n] = (seen[n] || 0) + 1; map.set(`${wi}|${di}|${n}|${seen[n]}`, it); });
+        }));
+        return map;
+      };
+      const before = keyed(old), after = keyed(block);
+      const worth = (id) => { const l = db.logs[id]; return (l && Object.values(l).some((v) => (Array.isArray(v) ? v.some(Boolean) : !!v))) || (used || []).includes(id); };
+      kept = [...before].some(([k, it]) => worth(it.id) && !after.has(k));
+      if (kept) { old.name = `${old.name} (old)`; db.blocks.splice(at + 1, 0, block); }
+      else {
+        for (const [k, it] of after) if (before.has(k)) it.id = before.get(k).id;
+        for (const [k, it] of before) if (!after.has(k)) delete db.logs[it.id];
+        db.blocks.splice(at, 1, block);
+      }
+    } else {
+      if (D.sameName(db, block.name)) { let n = 2; while (D.sameName(db, `${block.name} (${n})`)) n++; block.name = `${block.name} (${n})`; }
+      db.blocks.push(block);
+    }
+    db.currentBlockId = block.id;
+    return { block, kept };
   };
 
   /* ---------- A starting block for someone with no plan yet ---------- */
@@ -77,14 +183,25 @@
   /* ---------- Previous app's "Copy JSON" backup ---------- */
   D.isOldBackup = (o) => !!(o && typeof o === 'object' && !o.app && o.logs && o.e1rms);
   // Its logs are keyed by the same line ids the data file keeps, so they drop straight in.
+  // The updated version of that app can switch to kg, keeps a weight per set, a
+  // plate setup and rest days. All of those come across.
   D.mergeOld = function (db, old) {
     const ids = new Set(E.timeline(db).map((r) => r.item.id));
+    const own = db.profile.units;
     let logs = 0, missed = 0, links = 0;
     for (const [id, l] of Object.entries(old.logs || {})) {
       if (!ids.has(id)) { missed++; continue; }
       const cur = db.logs[id] || {};
       const next = Object.assign({}, cur);
-      if (l.actual !== undefined) next.load = String(l.actual);
+      const unit = unitOr(l.unit, 'lb');
+      // That app rounded kg to 1.25. If that is all that differs, keep the exact number.
+      const sameAsHeld = unit === 'kg' && own === 'lb' && !cur.unit && /^[\d.]+$/.test(cur.load || '') && Math.round((Number(cur.load) * 0.45359237) / 1.25) * 1.25 === Number(l.actual);
+      if (l.actual !== undefined && !sameAsHeld) {
+        next.load = String(l.actual);
+        delete next.w;
+        if (unit === own) delete next.unit; else next.unit = unit;
+        if (Array.isArray(l.setsWeights) && new Set(l.setsWeights.map(String).filter(Boolean)).size > 1) next.w = l.setsWeights.map(String);
+      }
       if (l.rpe) next.rpe = String(l.rpe);
       if (l.feel) next.feel = String(l.feel);
       if (l.note) next.cue = String(l.note);
@@ -100,6 +217,19 @@
       db.extraLinks.push({ id: String(v.id), title: String(v.title || 'Lift'), lift: String(v.category || 'accessory'), link: String(v.videoUrl || ''), cue: String(v.note || ''), feel: String(v.feel || ''), date: String(v.subtitle || '') });
       links++;
     }
+    if (unitOr(old.unit, '') && old.unit !== own) db.settings.show = old.unit;
+    D.tidy(db);
+    if (old.plateSystem === 'kg' || old.plateSystem === 'lb') {
+      const off = { kg: [], lb: [] };
+      for (const key of Array.isArray(old.plateDisabled) ? old.plateDisabled : []) { const [sys, w] = String(key).split(':'); if (off[sys] && Number(w) > 0) off[sys].push(Number(w)); }
+      Object.assign(db.loader, { sys: old.plateSystem, bar: Number(old.plateBarWeight) || 0, collars: !!old.plateCollars, off });
+    }
+    if (Array.isArray(old.restDaysLogged)) {
+      // Wednesday and Sunday were that app's fixed rest days.
+      if (!db.settings.restDays.length) db.settings.restDays = [0, 3];
+      db.rest = [...new Set(db.rest.concat(old.restDaysLogged.map(String)))].sort();
+    }
+    D.tidy(db);
     return { logs, missed, links };
   };
 

@@ -21,6 +21,41 @@
   };
   E.e1rm = (weight, reps, rpe) => weight / E.pct(reps, rpe);
 
+  /* ---------- Units ----------
+     db.profile.units is what the plan is written in. db.settings.show is what the
+     lifter wants to read and type. Stored numbers are never rewritten by a switch:
+     each log remembers the unit it was typed in. */
+  E.showUnit = (db) => ((db.settings || {}).show === 'kg' || (db.settings || {}).show === 'lb' ? db.settings.show : db.profile.units);
+  E.conv = (w, from, to) => (from === to ? w : from === 'kg' ? w * KG : w / KG);
+  const half = (w) => Math.round(w * 2) / 2;
+  // A weight held in plan units, as the lifter reads it.
+  E.disp = function (db, w) {
+    const own = db.profile.units, show = E.showUnit(db);
+    return w === null || w === undefined || show === own ? w : half(E.conv(w, own, show));
+  };
+  // Rewrites the weights inside shorthand ("Asc 225-235", "200 for 5", "80kg 2x10 @8")
+  // and leaves reps, sets, RPE, times and plate counts alone.
+  E.convertText = function (str, from, to) {
+    const text = String(str === null || str === undefined ? '' : str);
+    if (from === to || !text) return text;
+    return text.replace(/(\d+(?:\.\d+)?)(\s*(?:kgs?|lbs?)\b)?/gi, (m, num, unit, at) => {
+      const before = text.slice(0, at), after = text.slice(at + m.length);
+      if (!unit) {
+        if (/(?:@|\brpe|\bfor|\bdid|[x\u00d7])\s*$/i.test(before)) return m;
+        if (/^\s*(?:[x\u00d7]\s*\d|pl|sec|min\b|reps?\b|sets?\b|s\b|%)/i.test(after)) return m;
+      }
+      const src = unit ? (/kg/i.test(unit) ? 'kg' : 'lb') : from;
+      const out = src === to ? Number(num) : half(E.conv(Number(num), src, to));
+      return String(out) + (unit ? (/^\s/.test(unit) ? ' ' : '') + to : '');
+    });
+  };
+  // Several set weights as one entry: "225" when they match, else "225, 230, 235".
+  E.combine = function (list) {
+    const clean = (list || []).map((v) => String(v === null || v === undefined ? '' : v).trim()).filter(Boolean);
+    return new Set(clean).size === 1 ? clean[0] : clean.join(', ');
+  };
+  E.dateKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
   /* ---------- Parsing the sheet shorthand ---------- */
   const splitSets = (s) => String(s || '').split(',').map((p) => p.trim()).filter(Boolean);
   const nums = (s) => (String(s).match(/\d+(?:\.\d+)?/g) || []).map(Number);
@@ -166,22 +201,42 @@
   const isDone = (log) => !!(log && (log.done || (log.sets || []).some(Boolean)));
   E.isDone = isDone;
 
-  // What a logged line tells us: weight, reps, RPE and where each came from.
+  // What a logged line tells us: weight (in plan units), reps, RPE and where each came from.
   E.performance = function (db, row) {
     const log = db.logs[row.item.id];
     if (!log || !isDone(log)) return null;
-    const parsed = E.parseActual(log.load, db.profile.units);
-    const weight = row.lift ? parsed.top : parsed.first;
-    if (!weight) return null;
+    const own = db.profile.units;
+    const unit = log.unit === 'kg' || log.unit === 'lb' ? log.unit : own;
+    const read = (text) => {
+      const p = E.parseActual(text, unit);
+      const w = row.lift ? p.top : p.first;
+      return { p, weight: w ? Math.round(E.conv(w, unit, own) * 100) / 100 : null };
+    };
+    const whole = read(log.load);
+    const parsed = whole.p;
     const rpeP = E.parseRpe(row.item.rpe);
     const target = rpeP.sets.find(Boolean) || null;
     const logged = (log.reps || []).map(Number).filter((v) => v > 0);
     const planned = E.parseReps(row.item.reps)[0];
-    const reps = logged.length ? Math.max(...logged) : parsed.reps || (planned && planned.min) || null;
+    let weight = whole.weight;
+    let reps = logged.length ? Math.max(...logged) : parsed.reps || (planned && planned.min) || null;
     let rpe = log.rpe ? Number(log.rpe) : parsed.rpe;
     const explicit = !!rpe;
     if (!rpe && parsed.amrap && rpeP.amrap) rpe = rpeP.amrap;
     if (!rpe && target) rpe = target.mid;
+
+    // With a weight per set, weight and reps have to come from the same set.
+    if (Array.isArray(log.w)) {
+      let sets = log.w.map((text, i) => ({ weight: read(text).weight, reps: Number((log.reps || [])[i]) || (planned && planned.min) || null, ticked: !!(log.sets || [])[i] })).filter((x) => x.weight);
+      if (sets.some((x) => x.ticked)) sets = sets.filter((x) => x.ticked);
+      if (sets.length) {
+        const score = (x) => (row.lift && x.reps ? E.e1rm(x.weight, x.reps, rpe || 8) : x.weight);
+        const best = sets.reduce((a, b) => (score(b) > score(a) ? b : a));
+        weight = best.weight;
+        if (row.lift) reps = best.reps;
+      }
+    }
+    if (!weight) return null;
     return { weight, reps, rpe, explicit, targetRpe: target ? target.mid : null, row };
   };
 
@@ -224,10 +279,10 @@
 
   /* ---------- Rounding to what can be loaded ---------- */
   E.stepFor = function (db, lift) {
-    const unit = db.profile.units;
+    const own = db.profile.units, show = E.showUnit(db);
     const p = (db.settings.plates || {})[lift || 'other'];
-    if (p && p.step) return { unit: p.unit || unit, step: p.step };
-    return { unit, step: unit === 'kg' ? 2.5 : 5 };
+    if (p && p.step && (show === own || (p.unit || own) === show)) return { unit: p.unit || own, step: p.step };
+    return { unit: show, step: show === 'kg' ? 2.5 : 5 };
   };
   E.round = function (db, weight, lift, dir) {
     const { unit, step } = E.stepFor(db, lift);
@@ -236,7 +291,7 @@
     const f = dir === 'down' ? Math.floor : Math.round;
     const inPlate = f((weight * k) / step + 1e-9) * step;
     const back = inPlate / k;
-    return own === unit ? Math.round(back * 100) / 100 : Math.round(back);
+    return own === unit || E.showUnit(db) !== own ? Math.round(back * 100) / 100 : Math.round(back);
   };
 
   // How the last logged day of this lift felt compared with the plan.
@@ -272,7 +327,7 @@
     return pool.slice().sort((x, y) => score(x) - score(y))[0];
   };
 
-  const fmt = (w, db) => `${w} ${db.profile.units}`;
+  const fmt = (w, db) => `${E.disp(db, w)} ${E.showUnit(db)}`;
 
   /* ---------- Today's target for one planned line ---------- */
   E.target = function (db, itemId, idx, depth) {
@@ -310,17 +365,18 @@
         const pos = feel >= 0.5 ? 0 : feel <= -0.5 ? 1 : 0.5;
         w = E.round(db, load.lo + pos * (load.hi - load.lo), row.lift);
         w = Math.min(load.hi, Math.max(load.lo, w));
-        out.why.push(`Coach's range is ${load.lo}-${load.hi}. ` +
+        out.why.push(`Coach's range is ${E.disp(db, load.lo)}-${E.disp(db, load.hi)}. ` +
           (pos === 0 ? 'Bottom of it, because your last session felt harder than planned.'
             : pos === 1 ? 'Top of it, because your last session felt easier than planned.' : 'Middle of it.'));
       }
       out.weight = w; out.sets = perSet(w); out.source = 'coach';
       if (load.asc && load.hi > load.lo && sets.max > 1) {
         out.sets = Array.from({ length: sets.max }, (_, i) => Math.min(load.hi, E.round(db, load.lo + (load.hi - load.lo) * Math.min(1, i / Math.max(1, count - 1)), row.lift)));
-        out.label = `${out.sets[0]}-${out.sets[out.sets.length - 1]}`;
-        out.why = [`Coach's range is ${load.lo}-${load.hi}, ascending: work up from ${out.sets[0]} to ${out.sets[out.sets.length - 1]} across the sets.`];
+        const from = E.disp(db, out.sets[0]), to = E.disp(db, out.sets[out.sets.length - 1]);
+        out.label = `${from}-${to}`;
+        out.why = [`Coach's range is ${E.disp(db, load.lo)}-${E.disp(db, load.hi)}, ascending: work up from ${from} to ${to} across the sets.`];
       }
-      if (out.chart) out.why.push(`For reference, the RPE chart says ${fmt(out.chart, db)} from a ${out.max} max.`);
+      if (out.chart) out.why.push(`For reference, the RPE chart says ${fmt(out.chart, db)} from a ${Math.round(E.disp(db, out.max))} max.`);
       return out;
     }
 
@@ -343,14 +399,14 @@
         if (bump) out.why.push(`Block change ${bump > 0 ? '+' : ''}${(bump * 100).toFixed(1)}%.`);
         if (max && rpe) {
           const ceiling = max.value * E.pct(n, rpe) * 1.03;
-          if (w > ceiling) { w = ceiling; out.why.push(`Held back to what your ${out.max} max supports.`); }
+          if (w > ceiling) { w = ceiling; out.why.push(`Held back to what your ${Math.round(E.disp(db, out.max))} max supports.`); }
         }
       }
     }
     if (w === null && chart) {
       w = chart * (1 + adj);
       out.source = 'max';
-      out.why.push(`${n} reps at RPE ${rpe} is ${(E.pct(n, rpe) * 100).toFixed(1)}% on the RPE chart. Your estimated max is ${out.max}.`);
+      out.why.push(`${n} reps at RPE ${rpe} is ${(E.pct(n, rpe) * 100).toFixed(1)}% on the RPE chart. Your estimated max is ${Math.round(E.disp(db, out.max))}.`);
     }
     if (w !== null) {
       if (adj) out.why.push(adj < 0 ? 'Down 3%: your last session ran at least 1 RPE hard.' : 'Up 2%: your last session ran at least 1 RPE easy.');
@@ -362,43 +418,51 @@
     return out;
   };
 
-  function accessoryTarget(db, row, idx, out, load, first, rpeP, perSet) {
+  // Accessories step up in the unit on screen, then go back to plan units.
+  function accessoryTarget(db, row, idx, out, planLoad, first, rpeP, perSet) {
+    const own = db.profile.units, show = E.showUnit(db);
+    const see = (w) => (w === null || w === undefined ? w : E.disp(db, w));
+    const load = Object.assign({}, planLoad, { lo: see(planLoad.lo), hi: see(planLoad.hi) });
     let last = null;
     for (let i = row.order - 1; i >= 0; i--) {
       const r = idx.line[i];
       if (r.key !== row.key) continue;
       const p = E.performance(db, r);
-      if (p) { last = p; break; }
+      if (p) { last = Object.assign({}, p, { weight: see(p.weight) }); break; }
     }
-    const step = db.profile.units === 'kg' ? (last && last.weight < 15 ? 1 : 2.5) : (last && last.weight <= 30 ? 2.5 : 5);
+    const step = show === 'kg' ? (last && last.weight < 15 ? 1 : 2.5) : (last && last.weight <= 30 ? 2.5 : 5);
     const hiReps = first.max, loReps = first.min;
     const target = rpeP.sets.find(Boolean);
+    let w = null;
     if (load.lo !== null) {
-      out.weight = load.lo === load.hi ? load.lo : load.lo;
-      if (last && last.weight >= load.lo && last.weight < load.hi) out.weight = last.weight;
-      if (last && hiReps && last.reps >= hiReps && last.weight >= load.lo) out.weight = Math.min(load.hi, last.weight + step);
+      w = load.lo;
+      if (last && last.weight >= load.lo && last.weight < load.hi) w = last.weight;
+      if (last && hiReps && last.reps >= hiReps && last.weight >= load.lo) w = Math.min(load.hi, last.weight + step);
       out.why.push(`Coach's range is ${load.lo}${load.hi !== load.lo ? '-' + load.hi : ''}.` + (last ? ` Last time: ${last.weight}.` : ''));
       out.source = 'coach';
     } else if (last) {
       const log = db.logs[last.row.item.id];
       const said = (log.reps || []).map(Number).filter((v) => v > 0);
-      const lastReps = said.length >= 1 ? Math.min(...said) : E.parseActual(log.load, db.profile.units).reps;
+      const lastReps = said.length >= 1 ? Math.min(...said) : E.parseActual(log.load, own).reps;
       const rpeOk = !last.explicit || !target || last.rpe <= target.max;
       if (lastReps && hiReps && lastReps >= hiReps && rpeOk) {
-        out.weight = last.weight + step;
+        w = last.weight + step;
         out.why.push(`You got ${lastReps} at ${last.weight} last time, the top of ${loReps}-${hiReps}. Add ${step} and start at ${loReps}.`);
       } else if (lastReps && loReps && lastReps < loReps && last.explicit && target && last.rpe >= target.max + 1) {
-        out.weight = Math.round((last.weight * 0.95) / step) * step;
+        w = Math.round((last.weight * 0.95) / step) * step;
         out.why.push(`Last time ${last.weight} came in under ${loReps} reps at a high RPE. Drop about 5%.`);
       } else {
-        out.weight = last.weight;
+        w = last.weight;
         out.why.push(hiReps ? `Stay at ${last.weight} until every set reaches ${hiReps}, then add ${step}.` : `Same as last time: ${last.weight}.`);
       }
       out.source = 'last-time';
     } else {
       out.why.push('No history yet. Pick a weight that lands on the RPE, then log it.');
     }
-    if (out.weight !== null) out.sets = perSet(out.weight);
+    if (w !== null) {
+      out.weight = show === own ? w : Math.round(E.conv(w, show, own) * 100) / 100;
+      out.sets = perSet(out.weight);
+    }
     return out;
   }
 
@@ -471,6 +535,19 @@
     const open = days.find((d) => d.done < d.total && d.total);
     return open || days[days.length - 1] || null;
   };
+  // Rest days: the weekdays the lifter picked, plus any marked by hand.
+  E.isRestDay = (db, date) => ((db.settings || {}).restDays || []).includes(date.getDay()) || (db.rest || []).includes(E.dateKey(date));
+  // Hours since `from`, with hours that fall on a rest day counted twice.
+  E.fadeHours = function (db, from, to) {
+    let hours = 0;
+    for (let at = from; at < to;) {
+      const d = new Date(at);
+      const end = Math.min(to, new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime());
+      hours += ((end - at) / 36e5) * (E.isRestDay(db, d) ? 2 : 1);
+      at = end;
+    }
+    return hours;
+  };
   // Fatigue from logged sets, fading by half every 36 hours.
   E.recovery = function (db, now) {
     const t = now || Date.now();
@@ -479,8 +556,10 @@
     for (const row of line) {
       const log = db.logs[row.item.id];
       if (!log || !log.at || !isDone(log)) continue;
-      const hours = (t - Date.parse(log.at)) / 36e5;
-      if (hours < 0 || hours > 24 * 10) continue;
+      const at = Date.parse(log.at);
+      const since = (t - at) / 36e5;
+      if (!(since >= 0) || since > 24 * 10) continue;
+      const hours = E.fadeHours(db, at, t);
       const done = (log.sets || []).filter(Boolean).length || E.parseSets(row.item.sets).min;
       const ms = E.muscles(row.item.name);
       ms.forEach((m, i) => { load[m] = (load[m] || 0) + done * (i === 0 ? 9 : 5) * Math.pow(0.5, hours / 36); });
