@@ -246,6 +246,21 @@
     return title + banners + focus + list + extras;
   }
 
+  const disc = (sys, w) => `<i class="pl ${sys}${String(w).replace('.', '_')}">${w}</i>`;
+  // Under a barbell weight: the plates that go on each side, in their colours. A tap opens the calculator.
+  function plateStrip(it, weight) {
+    const o = loaderSet(), v = parseFloat(weight);
+    if (!(v > 0)) return '';
+    const goal = E.conv(v, su(), o.sys), r = PL.load(goal, o);
+    const under = goal < o.bar - 0.3;
+    const note = under ? `Less than the ${o.bar} ${o.sys} bar`
+      : `${r.stack.length ? 'Each side' : 'Empty bar'} · ${o.bar} ${o.sys} bar${r.short >= 0.3 ? ` · ${tenth(r.short)} ${o.sys} short` : ''}`;
+    const said = under || !r.stack.length ? note : `Plates on each side: ${r.stack.join(', ')} ${o.sys}. ${note}`;
+    return `<button class="strip" data-a="to-plates" data-id="${it.id}" aria-label="${esc(said)}. Open the plate calculator">
+      ${under ? '' : `<span class="side" aria-hidden="true"><u></u>${r.stack.map((w) => disc(o.sys, w)).join('')}<em></em></span>`}
+      <span class="says">${esc(note)} ›</span></button>`;
+  }
+
   function focusView(day, it) {
     const t = E.target(db, it.id, idx);
     const { n, l, count, done } = setInfo(it);
@@ -274,13 +289,14 @@
         <div class="grow"><h2>${esc(it.name)}</h2><p>Set ${s + 1} of ${count}${repsText(r) ? ` · ${esc(repsText(r))}` : ''}${rpe ? ` · <b>RPE ${esc(rpe)}</b>` : ''}</p></div></div>
       <div class="pills" role="group" aria-label="Sets">${pills}</div>
       ${dial('wt', 'weight', value, l.load && !l.w && !numberOnly(logText(l)) ? logText(l) : '—', 'decimal')}
+      ${barbell(it) ? `<div class="stripwrap">${plateStrip(it, value)}</div>` : ''}
       ${r.seconds ? `<p class="timed">${r.seconds} seconds</p>` : dial('rep', 'reps', reps || (r.min || ''), '—', 'numeric')}
       <p class="hint">${esc(hint)}${amrap ? `${hint ? '<br>' : ''}<b>${esc(amrap)}</b>` : ''}</p>
       <div class="tools" role="group" aria-label="About this lift">
         ${tool('Last block', 'data-a="panel" data-p="last"')}
         ${tool('Coach note', 'data-a="panel" data-p="note"', it.note ? '•' : '')}
         ${tool('Why', 'data-a="panel" data-p="why"')}
-        ${barbell(it) ? tool('Plates', 'data-a="to-plates"') : tool('How to', 'data-a="panel" data-p="picture"')}
+        ${tool('How to', 'data-a="panel" data-p="picture"')}
         ${tool('Video', 'data-a="panel" data-p="video"', mine.length || '')}
         ${tool('More', 'data-a="panel" data-p="more"')}
       </div>
@@ -1258,17 +1274,16 @@
     const total = PL.total(o, stack), both = PL.both(total, sys);
     const goal = goalWeight();
     const gap = goal === null ? 0 : Math.round((goal - total) * 10) / 10;
-    const disc = (w) => `<i class="pl ${sys}${String(w).replace('.', '_')}">${w}</i>`;
     const counts = stack.reduce((m, w) => m.set(w, (m.get(w) || 0) + 1), new Map());
     const collar = o.collars ? '<i class="collar"></i>' : '';
     const today = (curDay() ? curDay().items : []).filter(barbell).map((it) => ({ it, w: nextWeight(it) })).filter((x) => x.w);
     return `<div class="stack loader">
       <section class="card">
         <div class="grid2 totals"><div class="tile"><span>Kilograms</span><b class="num">${tenth(both.kg)}</b></div><div class="tile"><span>Pounds</span><b class="num">${tenth(both.lb)}</b></div></div>
-        <div class="barbell" aria-hidden="true"><div><em></em>${collar}${[...stack].reverse().map(disc).join('')}<u></u><s>${o.bar} ${sys}</s><u></u>${stack.map(disc).join('')}${collar}<em></em></div></div>
+        <div class="barbell" aria-hidden="true"><div><em></em>${collar}${[...stack].reverse().map((w) => disc(sys, w)).join('')}<u></u><s>${o.bar} ${sys}</s><u></u>${stack.map((w) => disc(sys, w)).join('')}${collar}<em></em></div></div>
         <p class="small muted" style="text-align:center">Each side: ${tenth(stack.reduce((a, b) => a + b, 0))} ${sys} · bar ${o.bar} ${sys}${o.collars ? ` · collars ${PL.COLLARS[sys]} ${sys}` : ''}</p>
         ${goal !== null && Math.abs(gap) >= 0.3 ? `<p class="small" style="text-align:center;color:var(--amber)">${gap > 0 ? `${gap} ${sys} under ${tenth(goal)}: these plates can't make it exactly.` : `The empty bar is already ${-gap} ${sys} over.`}</p>` : ''}
-        ${stack.length ? `<div class="row wrap" style="justify-content:center;margin-top:8px">${[...counts].map(([w, c]) => `<button class="chip" data-a="plate-off-bar" data-w="${w}" aria-label="Take one ${w} off each side">${c} × ${w} ✕</button>`).join('')}<button class="chip" data-a="plate-clear">Clear</button></div>` : ''}
+        ${stack.length ? `<div class="row wrap" style="justify-content:center;margin-top:8px">${[...counts].map(([w, c]) => `<button class="chip" data-a="plate-off-bar" data-w="${w}" aria-label="Take one ${w} off each side"><i class="sw pl ${sys}${String(w).replace('.', '_')}"></i>${c} × ${w} ✕</button>`).join('')}<button class="chip" data-a="plate-clear">Clear</button></div>` : ''}
       </section>
       <section class="card stack">
         <div><span class="lbl">Load this weight</span><div class="loadrow"><input id="ptarget" data-f="ptarget" inputmode="decimal" value="${esc(L.target)}" placeholder="e.g. 225" aria-label="Weight to load"><select data-f="punit" aria-label="Unit">${['lb', 'kg'].map((u) => `<option ${(L.unit || su()) === u ? 'selected' : ''}>${u}</option>`).join('')}</select><button class="btn sm" data-a="plate-load">Load</button></div></div>
@@ -1491,8 +1506,11 @@
     if (fn) { e.preventDefault(); fn(b); }
   }
   function relabel(id, s) {
-    const span = $('.btn.big span');
-    if (span && rowOf(id)) span.textContent = logLine(rowOf(id).item, E.target(db, id, idx), s);
+    const span = $('.btn.big span'), strip = $('.stripwrap'), row = rowOf(id);
+    if (!row) return;
+    const t = E.target(db, id, idx);
+    if (span) span.textContent = logLine(row.item, t, s);
+    if (strip) strip.innerHTML = plateStrip(row.item, shownWeight(row.item, t, s));
   }
   function onInput(e) {
     const el = e.target, f = el.dataset && el.dataset.f;
