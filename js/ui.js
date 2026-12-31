@@ -67,8 +67,36 @@
   const su = () => E.showUnit(db);
   const dw = (w) => E.disp(db, w); // plan units -> screen
   const planText = (text) => E.convertText(text, db.profile.units, su());
-  const logText = (l) => E.convertText((l && l.load) || '', (l && l.unit) || db.profile.units, su());
-  const setText = (l, s) => E.convertText((l.w && l.w[s]) || '', l.unit || db.profile.units, su());
+  // Which numbers in the shorthand are weights is E.convertText's call; fit says how each is rounded.
+  function refit(text, from, fit) {
+    const orig = String(text === null || text === undefined ? '' : text);
+    const out = E.convertText(orig, from, su());
+    if (from === su() || /kg|lb/i.test(orig)) return out;
+    const before = orig.match(/\d+(\.\d+)?/g) || [];
+    let i = 0;
+    return out.replace(/\d+(\.\d+)?/g, (m) => { const o = before[i++]; return o !== undefined && Number(o) !== Number(m) ? String(fit(Number(o))) : m; });
+  }
+  // A lifted weight is stored to a hundredth when its line changes unit, so switching back gives
+  // the number that was lifted; on screen it reads to a tenth of a kilo or half a pound.
+  const tidy = (w) => (su() === 'kg' ? Math.round(w * 10) / 10 : Math.round(w * 2) / 2);
+  const stored = (text, from) => (from === su() ? text : refit(text, from, (w) => Math.round(E.conv(w, from, su()) * 100) / 100));
+  const lifted = (text, from) => (from === su()
+    ? String(text).replace(/\d+\.\d+/g, (m) => (Math.abs(m * 4 - Math.round(m * 4)) > 1e-6 ? String(tidy(Number(m))) : m))
+    : refit(text, from, (w) => tidy(E.conv(w, from, su()))));
+  const logText = (l) => lifted((l && l.load) || '', (l && l.unit) || db.profile.units);
+  const setText = (l, s) => lifted((l.w && l.w[s]) || '', l.unit || db.profile.units);
+  // A weight still to be lifted, held in the plan's units. Shown in the other unit it
+  // becomes the nearest the plates and bar in use can make. In the plan's unit it is
+  // the plan's own number.
+  function onBar(w, cap) {
+    if (su() === db.profile.units) return w;
+    const o = loaderSet(), goal = E.conv(w, db.profile.units, o.sys);
+    if (goal < o.bar - 0.3) return dw(w);
+    return Math.round(E.conv(PL.nearest(goal, o, cap), o.sys, su()) * 2) / 2;
+  }
+  const capped = (it) => /cap/i.test(it.load || '');
+  // The coach's numbers for a lift, as the lifter would load them.
+  const coachText = (it) => (barbell(it) ? refit(it.load, db.profile.units, (w) => onBar(w, capped(it))) : planText(it.load));
   const numberOnly = (text) => /^\s*\d+(\.\d+)?\s*$/.test(text);
   const topOf = (text) => E.parseActual(text, su()).top;
   const round2 = (v) => Math.round(v * 100) / 100;
@@ -78,8 +106,8 @@
   function adopt(l) {
     const own = db.profile.units, from = l.unit || own, to = su();
     if (from !== to) {
-      if (l.load) l.load = E.convertText(l.load, from, to);
-      if (l.w) l.w = l.w.map((x) => E.convertText(x, from, to));
+      if (l.load) l.load = stored(l.load, from);
+      if (l.w) l.w = l.w.map((x) => stored(x, from));
     }
     if (to === own) delete l.unit; else l.unit = to;
     return l;
@@ -158,16 +186,26 @@
     return { n, l, count, done };
   }
   const isFinished = (it) => setInfo(it).done.every(Boolean);
-  const goalFor = (t, s) => { const w = t.sets[s] !== undefined && t.sets[s] !== null ? t.sets[s] : t.weight; return w === null ? null : dw(w); };
+  const goalFor = (t, s, it) => { const w = t.sets[s] !== undefined && t.sets[s] !== null ? t.sets[s] : t.weight; return w === null ? null : it && barbell(it) ? onBar(w, capped(it)) : dw(w); };
+  // The target as one entry: a range for ascending sets.
+  function targetText(it, t) {
+    if (t.weight === null) return t.label || '';
+    if (su() === db.profile.units || !barbell(it)) return t.label || String(dw(t.weight));
+    if (!t.label) return String(onBar(t.weight, capped(it)));
+    const from = goalFor(t, 0, it), to = goalFor(t, t.sets.length - 1, it);
+    return from === to ? String(from) : `${from}-${to}`;
+  }
   // The weight the next tap will log, in the screen's unit. '' when there is nothing to go on.
   function shownWeight(it, t, s) {
     const l = db.logs[it.id] || {};
-    const own = l.w ? setText(l, s) : '';
-    if (own) return own;
-    if (l.load && !l.auto && !l.w) { const text = logText(l); return numberOnly(text) ? text.trim() : ''; }
+    const unit = l.unit || db.profile.units, ticked = setInfo(it).done[s];
+    // a weight entered in the other unit but not lifted yet is rounded to the bar too
+    const toBar = (raw) => (unit !== su() && su() !== db.profile.units && barbell(it) && numberOnly(raw) ? String(onBar(E.conv(Number(raw), unit, db.profile.units))) : null);
+    if (l.w && l.w[s]) return (!ticked && toBar(l.w[s])) || setText(l, s);
+    if (l.load && !l.auto && !l.w) { const text = logText(l); return (!ticked && toBar(l.load)) || (numberOnly(text) ? text.trim() : ''); }
     const mine = l.w && !l.auto ? l.w.slice(0, s).filter(Boolean).pop() : '';
-    if (mine) return E.convertText(mine, l.unit || db.profile.units, su());
-    const goal = goalFor(t, s);
+    if (mine) return toBar(mine) || setText({ w: [mine], unit: l.unit }, 0);
+    const goal = goalFor(t, s, it);
     return goal === null ? '' : String(goal);
   }
   const repsFor = (it, s) => { const r = E.parseReps(it.reps); return r[Math.min(s, r.length - 1)] || { min: null }; };
@@ -199,7 +237,7 @@
       const shown = top ? String(top) : text;
       return { shown: shown.length <= 8 ? shown : 'logged', logged: E.isDone(l) };
     }
-    return { shown: t.label || (t.weight !== null ? String(dw(t.weight)) : ''), logged: false };
+    return { shown: targetText(it, t), logged: false };
   }
 
   function todayView() {
@@ -267,7 +305,7 @@
     const s = currentSet(it);
     const r = repsFor(it, s);
     const value = shownWeight(it, t, s);
-    const goal = goalFor(t, s);
+    const goal = goalFor(t, s, it);
     const reps = (l.reps || [])[s] || '';
     const art = artFor(it);
     const mine = videos.filter((v) => v.itemId === it.id);
@@ -281,8 +319,9 @@
         <button data-a="${kind}" data-id="${it.id}" data-s="${s}" data-d="-1" aria-label="Less ${name}">−</button>
         <label><input inputmode="${mode}" enterkeyhint="done" data-f="${kind}" data-id="${it.id}" data-s="${s}" value="${esc(val)}" placeholder="${esc(ph)}" aria-label="${name}, set ${s + 1}"><span>${kind === 'wt' ? su() : 'reps'}</span></label>
         <button data-a="${kind}" data-id="${it.id}" data-s="${s}" data-d="1" aria-label="More ${name}">+</button></div>`;
-    const asc = it.load && /^asc\s+(.*)/i.exec(planText(it.load));
-    const hint = [it.load && (asc ? `Coach: ${asc[1]}, ascending` : `Coach: ${planText(it.load)}`), goal !== null && String(goal) !== value && `target ${goal} ${su()}`].filter(Boolean).join(' · ');
+    const coach = it.load ? coachText(it) : '';
+    const asc = /^asc\s+(.*)/i.exec(coach);
+    const hint = [it.load && (asc ? `Coach: ${asc[1]}, ascending` : `Coach: ${coach}`), goal !== null && String(goal) !== value && `target ${goal} ${su()}`].filter(Boolean).join(' · ');
     const tool = (label, attrs, mark) => `<button ${attrs} data-id="${it.id}">${label}${mark ? `<i>${mark}</i>` : ''}</button>`;
     return `<section class="focus" data-id="${it.id}" aria-label="${esc(it.name)}">
       <div class="fhead">${art.length ? `<button class="thumbart" data-a="panel" data-p="picture" data-id="${it.id}" aria-label="How to do ${esc(it.name)}"><img data-art="${esc(art[0].thumb)}" alt=""></button>` : ''}
@@ -348,7 +387,7 @@
     const cells = weekSlots(it.id).map((r, wi) => {
       if (!r) return `<div class="wk"><b>W${wi + 1}</b><span>not this week</span></div>`;
       const t = E.target(db, r.item.id, idx);
-      return `<label class="wk ${wi === cur ? 'on' : ''}"><b>W${wi + 1}${E.isDone(db.logs[r.item.id]) ? ' ✓' : ''}</b><input inputmode="decimal" enterkeyhint="done" data-f="wk" data-id="${r.item.id}" value="${esc(logText(db.logs[r.item.id]))}" placeholder="${t.weight !== null ? dw(t.weight) : ''}" aria-label="Week ${wi + 1} weight"><span>${esc(r.item.load ? planText(r.item.load) : r.item.rpe ? '@' + r.item.rpe : '')}</span></label>`;
+      return `<label class="wk ${wi === cur ? 'on' : ''}"><b>W${wi + 1}${E.isDone(db.logs[r.item.id]) ? ' ✓' : ''}</b><input inputmode="decimal" enterkeyhint="done" data-f="wk" data-id="${r.item.id}" value="${esc(logText(db.logs[r.item.id]))}" placeholder="${t.weight !== null ? goalFor(t, -1, r.item) : ''}" aria-label="Week ${wi + 1} weight"><span>${esc(r.item.load ? coachText(r.item) : r.item.rpe ? '@' + r.item.rpe : '')}</span></label>`;
     }).join('');
     return `<div class="panel weeks"><div class="row between"><h3>Weights by week (${su()})</h3><button class="link" data-a="fill-weeks" data-id="${it.id}">+${weekStepSize()} ${su()} a week</button></div>
       <div class="weekgrid">${cells}</div>
@@ -357,13 +396,20 @@
 
   // This month: the coach's numbers and note.
   function notePanel(it) {
-    return `<div class="panel now"><h3>This block</h3><p>${esc(prescription(it))}${it.load ? ` · coach ${esc(planText(it.load))}` : ''}</p>
+    return `<div class="panel now"><h3>This block</h3><p>${esc(prescription(it))}${it.load ? ` · coach ${esc(coachText(it))}` : ''}</p>
       ${it.note ? `<p class="note">${esc(it.note)}</p>` : '<p class="muted small">No note from your coach for this one.</p>'}</div>`;
   }
   // The target and how it was worked out.
   function whyPanel(it) {
     const t = E.target(db, it.id, idx);
-    return `<div class="panel why"><h3>Why ${t.weight !== null ? `${esc(t.label || dw(t.weight))} ${su()}` : 'no number yet'}</h3><ul>${t.why.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>`;
+    let why = t.why;
+    if (t.weight !== null && su() !== db.profile.units && barbell(it) && /\d/.test(it.load || '')) {
+      // the exact conversion is mentioned here and nowhere else
+      const exact = refit(it.load, db.profile.units, (w) => tenth(E.conv(w, db.profile.units, su())));
+      why = [`Coach wrote ${it.load} ${db.profile.units}, which is ${exact.replace(/^[a-z]+ /i, '')} ${su()} exactly. On the bar: ${targetText(it, t)} ${su()}, the nearest your plates make.`]
+        .concat(why.filter((w) => !/^Coach/.test(w)));
+    }
+    return `<div class="panel why"><h3>Why ${t.weight !== null ? `${esc(targetText(it, t))} ${su()}` : 'no number yet'}</h3><ul>${why.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>`;
   }
 
   // Previous block, kept apart: its ranges, what was actually lifted, its notes.
@@ -375,7 +421,7 @@
     if (!same) return `<div class="panel prev"><h3>Last block · ${esc(prevBlock.name)}</h3><p class="muted small">This exercise wasn't in it.</p></div>`;
     const line = (r) => {
       const l = db.logs[r.item.id];
-      return `<div class="prevrow"><b>Wk ${r.wi + 1}</b><div>${esc(prescription(r.item))}${r.item.load ? ` · range <b>${esc(planText(r.item.load))}</b>` : ''}<br>Lifted: <b>${esc(l && l.load ? logText(l) : 'not logged')}</b>${l && l.rpe ? ` at RPE ${esc(l.rpe)}` : ''}${r.item.note && (r === same || r.item.note !== same.item.note) ? `<div class="note">${esc(r.item.note)}</div>` : ''}</div></div>`;
+      return `<div class="prevrow"><b>Wk ${r.wi + 1}</b><div>${esc(prescription(r.item))}${r.item.load ? ` · range <b>${esc(coachText(r.item))}</b>` : ''}<br>Lifted: <b>${esc(l && l.load ? logText(l) : 'not logged')}</b>${l && l.rpe ? ` at RPE ${esc(l.rpe)}` : ''}${r.item.note && (r === same || r.item.note !== same.item.note) ? `<div class="note">${esc(r.item.note)}</div>` : ''}</div></div>`;
     };
     const all = idx.line.filter((r) => r.bi === row.bi - 1 && r.key === row.key && r.di === same.di && r.nth === same.nth);
     // every week's number at a glance
@@ -444,7 +490,7 @@
         <div class="grid3" role="group" aria-label="How it felt">${['Fast', 'On target', 'Grinder'].map((v) => `<button class="chip ${l.feel === v ? 'on' : ''}" data-a="feel" data-id="${it.id}" data-v="${v}" aria-pressed="${l.feel === v}">${v}</button>`).join('')}</div>
         <label class="field"><span class="lbl">My cues for next time</span><textarea rows="2" data-f="cue" data-id="${it.id}">${esc(l.cue || '')}</textarea></label>
         <div><div class="row between"><label class="lbl" for="load-${it.id}">One weight for every set (${su()})</label><button class="link" data-a="step-size" aria-label="Change the weight step">Steps of ${weightStep()}</button></div>
-          <div class="allwt"><button class="btn" data-a="all-wt" data-id="${it.id}" data-d="-1" aria-label="Less on every set">−${weightStep()}</button><input id="load-${it.id}" inputmode="decimal" enterkeyhint="done" data-f="load" data-id="${it.id}" value="${esc(logText(l))}" placeholder="${t.weight !== null ? dw(t.weight) : 'what you used'}"><button class="btn" data-a="all-wt" data-id="${it.id}" data-d="1" aria-label="More on every set">+${weightStep()}</button></div></div>
+          <div class="allwt"><button class="btn" data-a="all-wt" data-id="${it.id}" data-d="-1" aria-label="Less on every set">−${weightStep()}</button><input id="load-${it.id}" inputmode="decimal" enterkeyhint="done" data-f="load" data-id="${it.id}" value="${esc(logText(l))}" placeholder="${t.weight !== null ? goalFor(t, -1, it) : 'what you used'}"><button class="btn" data-a="all-wt" data-id="${it.id}" data-d="1" aria-label="More on every set">+${weightStep()}</button></div></div>
         ${rowOf(it.id).block.weeks.length > 1 ? weeksPanel(it) : ''}
         <div class="links">${catalogue && barbell(it) ? `<button class="link" data-a="panel" data-p="picture" data-id="${it.id}">How to do it</button>` : ''}<button class="link" data-a="edit" data-id="${it.id}">Edit exercise</button></div>`];
     },
@@ -486,7 +532,7 @@
       <div class="seg" role="group" aria-label="Week">${block.weeks.map((w, i) => `<button class="chip ${i === wi ? 'on' : ''}" data-a="plan-week" data-i="${i}">${esc(w.name)}</button>`).join('')}</div>
       <div class="planweek">${(week ? week.days : []).map((d, di) => `<section class="planday">
         <div class="cap"><h2>${esc(d.name)}</h2>${isCur ? `<button class="link" data-a="go-day" data-w="${wi}" data-i="${di}">Open</button>` : ''}</div>
-        <div class="rows">${d.items.map((it) => { const t = E.target(db, it.id, idx); const n = lineNumber(it, t); return `<button class="nav" data-a="panel" data-p="lift" data-id="${it.id}"><span class="grow"><b>${esc(it.name)}</b><span>${esc(prescription(it))}${it.load ? ' · ' + esc(planText(it.load)) : ''}</span></span><span class="num ${n.logged ? 'got' : ''}">${esc(n.shown)}</span></button>`; }).join('')}</div>
+        <div class="rows">${d.items.map((it) => { const t = E.target(db, it.id, idx); const n = lineNumber(it, t); return `<button class="nav" data-a="panel" data-p="lift" data-id="${it.id}"><span class="grow"><b>${esc(it.name)}</b><span>${esc(prescription(it))}${it.load ? ' · ' + esc(coachText(it)) : ''}</span></span><span class="num ${n.logged ? 'got' : ''}">${esc(n.shown)}</span></button>`; }).join('')}</div>
         <button class="link" data-a="add-line" data-day="${d.id}">+ Exercise</button></section>`).join('')}</div>
       <button class="link" data-a="add-day" data-w="${wi}">+ Day</button>
       <button class="btn primary" data-a="next-block">Plan next block</button>
@@ -803,7 +849,7 @@
       if (!c.lift || seen.has(c.lift + c.variant)) return;
       seen.add(c.lift + c.variant);
       const t = E.target(temp, it.id, tidx);
-      rows.push(`<div class="li"><span class="grow"><b class="small">${esc(it.name)}</b><br><span class="small muted">${esc(prescription(it))}</span></span><span class="num">${t.weight !== null ? dw(t.weight) : '—'}</span></div>`);
+      rows.push(`<div class="li"><span class="grow"><b class="small">${esc(it.name)}</b><br><span class="small muted">${esc(prescription(it))}</span></span><span class="num">${t.weight !== null ? onBar(t.weight) : '—'}</span></div>`);
     }));
     return rows.join('');
   }
@@ -1068,7 +1114,7 @@
         id: E.uid('vid'), itemId: itemId || null,
         lift: row ? row.lift || 'accessory' : ['squat', 'bench', 'deadlift'].includes(view.filter) ? view.filter : 'accessory',
         label: row ? row.item.name : 'Lift',
-        weight: l.load ? logText(l) : t && t.weight !== null ? String(dw(t.weight)) : '',
+        weight: l.load ? logText(l) : t && t.weight !== null ? String(goalFor(t, -1, row.item)) : '',
         unit: su(),
         reps: (l.reps || []).filter(Boolean).pop() || (row ? String((E.parseReps(row.item.reps)[0] || {}).min || '') : ''),
         created: new Date().toISOString(), type: file.type || 'video/mp4', size: file.size,
@@ -1153,7 +1199,7 @@
     if (l.sets[s]) {
       // Ticking a set means it was done as shown. A single weight typed for the
       // whole line stands as it is.
-      if (value && !(l.load && !l.auto && !l.w)) {
+      if (value && !(l.load && !l.auto && !l.w && (l.unit || db.profile.units) === su())) {
         adopt(l);
         l.w = Array.from({ length: count }, (_, i) => (l.w && l.w[i]) || '');
         if (l.auto === undefined) l.auto = true;
@@ -1195,7 +1241,7 @@
     const t = E.target(db, id, idx);
     const shown = parseFloat(shownWeight(rowOf(id).item, t, s));
     const l = perSet(id);
-    const from = shown || goalFor(t, s) || startWeight();
+    const from = shown || goalFor(t, s, rowOf(id).item) || startWeight();
     l.w[s] = String(inSteps(from, dir, weightStep()));
     settle(l); save(); render();
   }
@@ -1203,10 +1249,10 @@
     const t = E.target(db, id, idx);
     const l = adopt(logOf(id));
     if (l.w) {
-      l.w = l.w.map((x, s) => String(inSteps(parseFloat(x) || goalFor(t, s) || startWeight(), dir, weightStep())));
+      l.w = l.w.map((x, s) => String(inSteps(parseFloat(x) || goalFor(t, s, rowOf(id).item) || startWeight(), dir, weightStep())));
       settle(l);
     } else {
-      l.load = String(inSteps(topOf(l.load) || goalFor(t, 0) || startWeight(), dir, weightStep()));
+      l.load = String(inSteps(topOf(l.load) || goalFor(t, 0, rowOf(id).item) || startWeight(), dir, weightStep()));
       l.auto = false; view.prepared = null;
     }
     save(); render();
@@ -1220,7 +1266,7 @@
     const slots = weekSlots(id);
     const here = rowOf(id).wi;
     const at = (wi) => { const r = slots[wi]; return r ? topOf(logText(db.logs[r.item.id])) : null; };
-    const target = (wi) => { const r = slots[wi]; if (!r) return null; const t = E.target(db, r.item.id, idx); return t.weight === null ? null : dw(t.weight); };
+    const target = (wi) => { const r = slots[wi]; if (!r) return null; const t = E.target(db, r.item.id, idx); return t.weight === null ? null : goalFor(t, -1, r.item); };
     // start from this week's weight, else the first one entered, else the first target
     const order = [here].concat(slots.map((r, wi) => wi));
     let from = order.find((wi) => at(wi));
@@ -1254,10 +1300,8 @@
   }
   function nextWeight(it) {
     const t = E.target(db, it.id, idx);
-    const { l, done } = setInfo(it);
-    const s = Math.max(0, done.indexOf(false));
-    const typed = l.w ? parseFloat(setText(l, s)) : l.load && !l.auto && numberOnly(logText(l)) ? parseFloat(logText(l)) : null;
-    return typed || goalFor(t, s);
+    const s = Math.max(0, setInfo(it).done.indexOf(false));
+    return parseFloat(shownWeight(it, t, s)) || goalFor(t, s, it);
   }
   const platesView = () => header('Plates', 'What goes on the bar') + platesBody();
   // Opened from the menu, the calculator starts on today's next barbell weight.

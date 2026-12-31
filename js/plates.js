@@ -13,18 +13,38 @@
   P.total = (o, stack) => base(o) + 2 * (stack || []).reduce((a, b) => a + Number(b || 0), 0);
   P.both = (total, sys) => (sys === 'kg' ? { kg: total, lb: total * LB_PER_KG } : { kg: total / LB_PER_KG, lb: total });
 
-  // The heaviest load that doesn't pass the target (in plate units), using as few
-  // plates as possible from those the gym has. Returns { stack, total, short }.
-  P.load = function (target, o) {
-    const STEP = 1.25;
+  const STEP = 1.25;
+  // For each side, every weight (in STEPs, up to room) the gym's plates can make,
+  // with the fewest plates that make it.
+  function reach(room, o) {
     const off = o.off || [];
     const sizes = P.PLATES[o.sys].filter((w) => !off.includes(w)).map((w) => [w, Math.round(w / STEP)]);
-    const room = Math.max(0, Math.min(1200, Math.floor(((Math.min(target, 3000) - base(o)) / 2 + 0.05) / STEP)));
     const count = [0], last = [0];
     for (let i = 1; i <= room; i++) {
       count[i] = Infinity;
       for (const [w, units] of sizes) if (units <= i && count[i - units] + 1 < count[i]) { count[i] = count[i - units] + 1; last[i] = w; }
     }
+    return { count, last };
+  }
+  const clamp = (n) => Math.max(0, Math.min(1200, n));
+
+  // The bar total nearest the target that these plates can make. A tie, or a cap, goes under.
+  P.nearest = function (target, o, cap) {
+    const side = (Math.min(target, 3000) - base(o)) / 2;
+    const { count } = reach(clamp(Math.ceil(side / STEP) + 40), o);
+    let best = base(o);
+    count.forEach((c, i) => {
+      const total = base(o) + 2 * i * STEP;
+      if (c !== Infinity && !(cap && total > target + 0.05) && Math.abs(total - target) < Math.abs(best - target) - 1e-9) best = total;
+    });
+    return best;
+  };
+
+  // The heaviest load that doesn't pass the target (in plate units), using as few
+  // plates as possible from those the gym has. Returns { stack, total, short }.
+  P.load = function (target, o) {
+    const room = clamp(Math.floor(((Math.min(target, 3000) - base(o)) / 2 + 0.05) / STEP));
+    const { count, last } = reach(room, o);
     let at = room;
     while (at > 0 && count[at] === Infinity) at--;
     const stack = [];
